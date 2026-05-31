@@ -43,13 +43,10 @@ LOG_FILE  = Path("ocr_campos_log.json")
 def get_gemini_url():
     return (f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}")
-RENDER_DPI   = 200
-SEP_HEIGHT   = 12
-
 # Recortes (x1%, y1%, x2%, y2%)
 CROP_F1_FECHA = (0.60, 0.11, 0.93, 0.22)
 CROP_F1_TIPO  = (0.74, 0.87, 1.00, 1.00)
-CROP_F2_ROW   = (0.02, 0.42, 0.98, 0.57)
+CROP_F2_ROW   = (0.02, 0.38, 0.98, 0.62)  # más amplio para layouts variables
 
 MESES_ES = {
     "enero":1,"febrero":2,"marzo":3,"abril":4,"mayo":5,"junio":6,
@@ -145,14 +142,14 @@ def normalize_tipo(s: str) -> str:
     s = str(s or "").strip().upper().replace(" ", "").replace(".", "")
     return s if s in TIPOS_VALIDOS else (s if s else "")
 
-def ruta_destino(subfolder: str, tipo_o_proc: str, fecha_str: str) -> str:
-    """Genera la ruta destino sugerida basada en fecha y tipo extraídos."""
-    if not fecha_str or not tipo_o_proc:
+def ruta_destino(subfolder: str, fecha_str: str) -> str:
+    """Genera ruta destino por semestre: DESTINO/Subfolder/YYYY-S1 o YYYY-S2."""
+    if not fecha_str:
         return ""
     try:
-        dt = datetime.strptime(fecha_str, "%Y-%m-%d")
-        mes = MESES_OUT[dt.month]
-        return str(DESTINO_BASE / subfolder / tipo_o_proc / str(dt.year) / mes)
+        dt  = datetime.strptime(fecha_str, "%Y-%m-%d")
+        sem = "S1" if dt.month <= 6 else "S2"
+        return str(DESTINO_BASE / subfolder / f"{dt.year}-{sem}")
     except Exception:
         return ""
 
@@ -167,11 +164,15 @@ PROMPT_F1 = (
 )
 
 PROMPT_F2 = (
-    "This image shows a notification line with a work date and procedure code.\n"
-    "The date is written in Spanish (e.g. '24 de Febrero de 2025').\n"
-    "The procedure code is near the word 'Procedimiento' (e.g. NTCSE-R).\n"
+    "This image is from a meter verification notification document.\n"
+    "Find TWO things:\n"
+    "1. DATE: Look for a line starting with 'Dicho trabajo se realizara el dia' followed by a date in Spanish "
+    "(e.g. '24 de Febrero de 2025'). Convert to YYYY-MM-DD.\n"
+    "2. PROCEDURE: Look for the word 'Procedimiento' followed by a code. "
+    "Common values: NTCSE-R, NTCSE, NTCSER, P227, RECLAMO. "
+    "It usually appears on the same line as the date, at the right side.\n"
     'Reply ONLY with valid JSON: {"fecha": "YYYY-MM-DD", "procedimiento": "NTCSE-R"}\n'
-    'Use "" if you cannot read a value.'
+    'Use "" if a value is not visible in the image.'
 )
 
 # ── Log thread-safe ────────────────────────────────────────────────────────────
@@ -204,7 +205,7 @@ def process_flujo1(pdf_path: Path) -> dict:
         tipo  = normalize_tipo(data.get("tipo", ""))
 
         r.update({"fecha_insp": fecha, "tipo": tipo,
-                  "ruta_dest": ruta_destino("Certificados", tipo, fecha),
+                  "ruta_dest": ruta_destino("Certificados", fecha),
                   "gemini_raw": raw})
     except Exception as e:
         r["error"] = str(e)
@@ -225,25 +226,46 @@ def process_flujo2(pdf_path: Path) -> dict:
         proc  = str(data.get("procedimiento", "")).strip().upper()
 
         r.update({"fecha_str": fecha, "procedimiento": proc,
-                  "ruta_dest": ruta_destino("Notificaciones", proc, fecha),
+                  "ruta_dest": ruta_destino("Notificaciones", fecha),
                   "gemini_raw": raw})
     except Exception as e:
         r["error"] = str(e)
     return r
 
 # ── Procesamiento en paralelo ──────────────────────────────────────────────────
+def _is_complete(r: dict) -> bool:
+    """True si el resultado tiene todos los campos clave."""
+    if r.get("error"):
+        return False
+    if "fecha_insp" in r:   # flujo 1
+        return bool(r.get("fecha_insp") and r.get("tipo"))
+    return bool(r.get("fecha_str") and r.get("procedimiento"))  # flujo 2
+
 def process_batch(pdfs: list, fn, log: dict, log_key: str) -> list:
-    """Procesa una lista de PDFs en paralelo con WORKERS hilos."""
-    cached  = [log[log_key][str(p)] for p in pdfs if str(p) in log[log_key]]
-    pending = [p for p in pdfs if str(p) not in log[log_key]]
+    """Procesa en paralelo. Los incompletos (fecha o tipo vacío) se reintentan."""
     total   = len(pdfs)
-    done    = len(cached)
-    results = list(cached)
+    results = []
 
-    if not pending:
+    # Separar: completos (usar cache), incompletos (reintentar), nuevos
+    complete = []
+    retry    = []
+    pending  = []
+    for p in pdfs:
+        key = str(p)
+        if key not in log[log_key]:
+            pending.append(p)
+        elif _is_complete(log[log_key][key]):
+            complete.append(log[log_key][key])
+        else:
+            retry.append(p)   # estaban en cache pero incompletos
+
+    print(f"  Cache completos: {len(complete)} | A reintentar: {len(retry)} | Nuevos: {len(pending)}", flush=True)
+    results = list(complete)
+    done    = len(complete)
+    to_process = retry + pending
+
+    if not to_process:
         return results
-
-    print(f"  {done} ya procesados (cache). Procesando {len(pending)} nuevos con {WORKERS} hilos...", flush=True)
 
     def worker(pdf_path):
         r = fn(pdf_path)
@@ -253,7 +275,7 @@ def process_batch(pdfs: list, fn, log: dict, log_key: str) -> list:
         return r
 
     with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="gemini") as ex:
-        futures = {ex.submit(worker, p): p for p in pending}
+        futures = {ex.submit(worker, p): p for p in to_process}
         for future in as_completed(futures):
             try:
                 r = future.result()
@@ -264,8 +286,9 @@ def process_batch(pdfs: list, fn, log: dict, log_key: str) -> list:
             done += 1
             fecha = r.get("fecha_insp") or r.get("fecha_str") or "?"
             tipo  = r.get("tipo") or r.get("procedimiento") or "?"
+            flag  = " [REINTENTO]" if futures[future] in retry else ""
             err   = f"  ERR:{r.get('error','')[:30]}" if r.get("error") else ""
-            print(f"  [{done:>5}/{total}] {r['nombre'][:50]:<50}  {fecha}  {tipo}{err}", flush=True)
+            print(f"  [{done:>5}/{total}] {r['nombre'][:48]:<48}  {fecha}  {tipo}{flag}{err}", flush=True)
 
     return results
 
