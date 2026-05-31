@@ -1,0 +1,28 @@
+# Config con API key (nunca subir)
+app_config.json
+
+# Logs de progreso
+ocr_campos_log.json
+
+# Excel generados
+*.xlsx
+
+# Carpetas de datos y salida
+NTCSER 2025 I/
+NTCSER_ORGANIZADO/
+NTCSER_POR_FECHA/
+EXTRACCION_OCR/
+
+# ZIP fuente
+*.zip
+
+# Archivos temporales Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Scripts de simulación/test
+simular_semestres.py
+test_ocr_muestra.py
