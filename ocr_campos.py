@@ -14,7 +14,7 @@ import sys, io as _io
 if hasattr(sys.stdout, "buffer"):
     sys.stdout = _io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
-import json, re, time, base64, threading
+import json, re, time, base64, threading, random
 import urllib.request
 from pathlib import Path
 from datetime import datetime
@@ -90,8 +90,10 @@ def gemini_call(img: Image.Image, prompt: str) -> str:
         except Exception as e:
             last = e
             is_429 = "429" in str(e)
-            wait = 60 if is_429 and attempt == 0 else (30 if is_429 else 3 * (2 ** attempt))
-            print(f"    [{threading.current_thread().name}] retry {attempt+1}: {'RateLimit' if is_429 else str(e)[:50]} — {wait}s", flush=True)
+            base  = 20 if is_429 and attempt == 0 else (10 if is_429 else 3 * (2 ** attempt))
+            jitter = random.uniform(0, base * 0.5)
+            wait   = base + jitter
+            print(f"    [{threading.current_thread().name}] retry {attempt+1}: {'RateLimit' if is_429 else str(e)[:50]} — {wait:.1f}s", flush=True)
             time.sleep(wait)
     raise last
 
